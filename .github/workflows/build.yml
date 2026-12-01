@@ -60,6 +60,8 @@ jobs:
         dir: ${{ fromJSON(needs.versions.outputs.dirs) }}
         os: [ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: ${{ matrix.dir }}
