@@ -1,0 +1,100 @@
+# servoctl — how it works inside
+
+For whoever maintains this. The user guide is GUIDE.md.
+
+## The parts
+
+| File | What it is | Depends on |
+|---|---|---|
+| `protocol.rs` | The Feetech STS wire format: packets, registers, encodings. Pure functions. | nothing |
+| `bus.rs` | `trait Bus` and the real serial port. Retries, timeouts, echo stripping. | protocol |
+| `sim.rs` | A simulated bus of physically modelled servos, on a clock the caller advances. | protocol, bus |
+| `motion.rs` | `Axis`: one joint's setpoint generator. Pure, no bus, no clock. | nothing |
+| `arm.rs` | The settings file: joints, calibration, leader pairing, tuning. | protocol |
+| `controller.rs` | The control thread: the tick, commands, programs, safety, connection. | all of the above |
+| `calib.rs` | Calibration: measuring (automatic, by hand) and storing. `impl Controller`. | controller |
+| `diag.rs` | The hardware report. `impl Controller`. | controller |
+| `app.rs`, `theme.rs` | The window (egui). Sends `Command`s, draws a snapshot (`Shared`). | controller types |
+
+The window and the control thread share nothing but a command channel one way and a snapshot behind
+a mutex the other. The window can freeze without the arm noticing; the arm's bus can stall without
+the window noticing.
+
+## The tick (100 Hz)
+
+1. `read_feedback`: one sync read of every servo's status block (position, speed, load, voltage,
+   temperature). Speed is taken from successive positions.
+2. What each joint should do: keys set `Drive::Jog`, a pose sets `Drive::Goto`, a program (dance,
+   check, self-calibration) drives its joints, the leader arm sets a `Goto` every tick.
+3. `stream`: every powered joint's `Axis` is advanced by the tick's real `dt` and the goals are sent
+   in one sync write (`Acceleration` 254, `Goal_Position`, `Goal_Velocity` 0).
+
+Between ticks the thread waits on the command channel, so a command is handled when it arrives; a
+jog also steps and writes its own joint immediately (`kick`).
+
+Time inside the loop is `self.t`, advanced by `dt`. Real `dt` on an arm; whatever a test says in a
+test. Nothing in the control logic reads the wall clock.
+
+## Why the path is planned here
+
+Up to 0.5.1 the servo was given a far goal with a speed and an acceleration and left to plan the
+move. That depends on what the firmware does between one goal and the next (restart the ramp? carry
+its speed over?), which is not documented and cannot be observed. Streaming small steps makes the
+servo a plain position follower, which is the one thing every firmware does the same way, and is
+what LeRobot does with this arm.
+
+## The three rules of an `Axis`
+
+* Its speed changes no faster than `accel` (starting) or `decel` (stopping, 2.5 times brisker).
+* It stays inside `[lo, hi]` and slows in time to stop exactly on a limit.
+* It is never more than `lead` (8°) ahead of the measured position. This is what bounds the run-on
+  after a key is let go, makes a blocked joint detectable (`held_back` and standing still), and
+  makes "faster than the servo can go" degrade into "as fast as it can".
+
+On release the setpoint is also pulled back to within a small allowance of the joint and its speed
+capped at the joint's measured speed, so the joint stops on its own momentum and nothing more.
+
+## Calibration
+
+Everything is measured with `Homing_Offset` = 0, where a reading is the encoder. Then
+`store_calibration` writes offset, min and max in one go, reads the registers back, and checks that
+the reading changed by exactly the change in offset. If it did not (a servo that ignores the
+register), the old offset is restored and the zero is kept in `ServoCal::zero_counts` instead.
+
+The offset is the middle of the travel minus 2048, so its magnitude is at most 2047, and the travel
+lies inside 0..4095 of the encoder; therefore every reading in the stored frame lies inside 0..4095
+with plain subtraction. Whether a given firmware would wrap an out-of-range reading round the turn
+is never relied upon. (The hardware report tests it and says which it is.)
+
+Automatic measuring is a state machine per joint (`Stage`: Down, BackToRest, Up, Home) driven by
+`Drive::Jog` at 45°/s with a 4° lead and a torque limit scaled to the supply voltage. An end is
+"asked on, and no progress for 0.4 s". The result is refused when it is under 60% of what the SO-101
+model gives for a joint of that name.
+
+## Safety, in one place
+
+| Event | What happens |
+|---|---|
+| Space | Moving joints are frozen at their measured position with no ramp; standing joints are not touched; nothing is accepted until Enter |
+| Key released, window unfocused, window frozen (0.3 s) | The setpoint ramps to a stand |
+| Self-calibration with the window gone | Ended; the arm goes to rest (`rest_after_fault`) |
+| A spray (`spray.rs`, `Program::Spray`) | A latch like the dance. `spray.rs` holds a planar model of the SO-101 (`SHOULDER`, `UPPER_ARM`, `FOREARM`, `TOOL`; `tip_at`, `angles_for`) and `spray_geometry` maps its angles to this arm's servos (base sense assumed, shoulder/elbow sense and anchor read off the rest end of their travel, two config switches to turn them round). `start_spray` writes one loop as legs: `Motion::Move` (joint by joint: to rest, getting there, wrist tilts) and `Motion::Path` (four joints following sampled points of an arc about the thing, driven with `Drive::Follow`). `drive_spray` gives each leg its computed time plus `DWELL_S` and goes on once every joint is within `NEAR_DEG`. A fault leaves it on, keys are ignored, the window is not needed; it ends on `Spray(false)`, `GoRest`, the stop, or when its loops are done |
+| Anything going wrong during a dance | The dance is a latch and stays on: `rest_after_fault` returns at once; `drive_dance` marks the joint out, has it held again when allowed, and eases it back in (`Dancer::since`/`walk`, `Joint::born`); heat halves the size (`Dance::calm`); a lost board sets `dance_when_back` and the dance restarts when servos answer. Only `Dance(false)`, `GoRest` and the stop end it; move keys, Home and the mode switch are ignored |
+| A servo's torque found off (restart, protection) | Its setpoint is dropped; it is held again, three times a minute at most, not while hot; the arm goes to rest |
+| A servo stops answering (3 missed replies) | Its setpoint stands still; the held joints go to rest; it is owed a rest (`owed_rest`) and follows when it answers |
+| Leader arm lost | Keyboard mode; the follower goes to rest |
+| A reading outside 0..4095 | The joint is not powered or driven until calibrated |
+| Board gone (30 failed ticks) | Everything about the bus is forgotten; reconnects by itself; if the arm was held (`rest_when_back`) it goes to rest once servos answer again |
+| Any of the above while stopped (Space) | Nothing moves, then or after Resume |
+| Program closed, Disconnect | Servos are left holding |
+
+## Testing
+
+`sim.rs` models each servo as a DC motor behind a proportional-derivative loop: push proportional to
+the error up to the torque limit, falling off with speed, scaled by the supply voltage; static and
+sliding friction; a steady load; end stops; the overload protection; and a frame with no wrap.
+`controller_tests.rs` runs the real controller against it in simulated time. `--mock` runs the same
+simulation in the window, as a small arm with ends, weight and a 5 V supply.
+
+What the simulation cannot tell: the real firmware's quirks, the real adapter's latency, the real
+arm's geometry. That is what the hardware report is for.
