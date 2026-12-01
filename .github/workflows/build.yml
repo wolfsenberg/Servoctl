@@ -1,23 +1,68 @@
 name: build
 
+# Each servoctl-v*/ folder is a self-contained version.
+#  - Tag vX.Y.Z  -> builds servoctl-vX.Y.Z/ and attaches the binaries to that release.
+#  - Push / PR   -> builds only the version folders that changed.
+#  - Manual run  -> builds every version folder.
+
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
+  versions:
+    runs-on: ubuntu-latest
+    outputs:
+      dirs: ${{ steps.pick.outputs.dirs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: pick
+        shell: bash
+        run: |
+          all=$(ls -d servoctl-v*/ 2>/dev/null | sed 's#/$##' | while read d; do [ -f "$d/Cargo.toml" ] && echo "$d"; done)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            dirs="servoctl-${GITHUB_REF_NAME}"
+            [ -f "$dirs/Cargo.toml" ] || { echo "::error::No folder $dirs for tag $GITHUB_REF_NAME"; exit 1; }
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            dirs="$all"
+          else
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+              base="${{ github.event.pull_request.base.sha }}"
+            else
+              base="${{ github.event.before }}"
+            fi
+            if [[ -z "$base" || "$base" =~ ^0+$ ]] || ! git cat-file -e "$base" 2>/dev/null; then
+              dirs="$all"
+            else
+              changed=$(git diff --name-only "$base" HEAD)
+              if echo "$changed" | grep -q '^\.github/'; then
+                dirs="$all"
+              else
+                dirs=$(echo "$changed" | cut -d/ -f1 | sort -u | grep -Fx -f <(echo "$all") || true)
+              fi
+            fi
+          fi
+          json=$(printf '%s\n' $dirs | jq -R . | jq -cs 'map(select(length>0))')
+          echo "Building: $json"
+          echo "dirs=$json" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: versions
+    if: needs.versions.outputs.dirs != '[]'
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-22.04
-            artifact: servoctl-linux-x86_64
-            binary: target/release/servoctl
-          - os: windows-latest
-            artifact: servoctl-windows-x86_64
-            binary: target/release/servoctl.exe
+        dir: ${{ fromJSON(needs.versions.outputs.dirs) }}
+        os: [ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -25,14 +70,17 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config libxkbcommon-dev libwayland-dev libgl1-mesa-dev
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.dir }}
       - run: cargo test --release
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.binary }}
+          name: ${{ matrix.dir }}-${{ runner.os == 'Windows' && 'windows' || 'linux' }}-x86_64
+          path: ${{ matrix.dir }}/target/release/${{ runner.os == 'Windows' && 'servoctl.exe' || 'servoctl' }}
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.binary }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: ${{ matrix.dir }}/target/release/${{ runner.os == 'Windows' && 'servoctl.exe' || 'servoctl' }}
