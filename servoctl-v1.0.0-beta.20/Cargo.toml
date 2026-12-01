@@ -1,0 +1,23 @@
+[package]
+name = "servoctl"
+version = "1.0.0-beta.20"
+edition = "2021"
+description = "Keyboard and leader/follower controller for Feetech STS servo arms (SO-101), with per-servo calibration."
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = "0.29"
+serialport = "4"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

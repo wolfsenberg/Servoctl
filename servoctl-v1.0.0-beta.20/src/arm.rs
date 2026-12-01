@@ -1,0 +1,614 @@
+//! The arm as the operator set it up: which servos, in what order, called what, and each one's
+//! calibration. Saved as JSON in the user's config directory so it survives restarts.
+//!
+//! The servo's own registers (`Homing_Offset`, `Min/Max_Position_Limit`) remain the source of truth
+//! for its frame and travel; this file keeps a copy plus what the servo cannot hold: the joint's
+//! name, whether its direction is reversed on screen, and whether it turns freely.
+
+use crate::protocol::*;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const DEFAULT_NAMES: [&str; 6] = [
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll",
+    "gripper",
+];
+
+/// Limits are written this far inside each measured end, so a jog stops short rather than stalling.
+pub const LIMIT_MARGIN_DEG: f32 = 2.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ServoCal {
+    pub id: u8,
+    pub name: String,
+    /// The `Homing_Offset` written at Set zero, as a signed count. Compared against the servo's
+    /// register on connect: a mismatch means the servo was zeroed by something else.
+    pub zero_offset: Option<i32>,
+    /// Measured travel in the calibrated frame, counts. Also written into the servo's limit registers.
+    pub min_counts: i32,
+    pub max_counts: i32,
+    /// The servo's positive direction is the joint's negative: readout and keys are flipped.
+    pub inverted: bool,
+    /// No stops: the limits are the whole turn and nothing is clamped.
+    pub free_rotation: bool,
+    pub calibrated: bool,
+    /// Where this joint parks when the operator asks for Rest, in the servo's counts.
+    pub rest_counts: Option<i32>,
+    /// The reading that is this joint's 0°. Always the middle of the scale, except on a servo that
+    /// does not apply an offset, where the zero has to be kept here.
+    #[serde(default = "centre")]
+    pub zero_counts: i32,
+}
+
+fn centre() -> i32 {
+    CENTRE
+}
+
+/// About how far each joint of a standard SO-101 travels, in degrees, by its usual name (from the
+/// arm's published model). A joint that measures much less than this was stopped by something else.
+/// Nothing is assumed about a joint with another name, or about the wrist roll, which has no ends.
+pub fn expected_travel_deg(name: &str) -> Option<f32> {
+    match name {
+        "shoulder_pan" => Some(220.0),
+        "shoulder_lift" => Some(200.0),
+        "elbow_flex" => Some(190.0),
+        "wrist_flex" => Some(190.0),
+        "gripper" => Some(100.0),
+        _ => None,
+    }
+}
+
+impl Default for ServoCal {
+    fn default() -> Self {
+        Self::new(0, "")
+    }
+}
+
+impl ServoCal {
+    pub fn new(id: u8, name: &str) -> Self {
+        Self {
+            id,
+            name: name.to_string(),
+            zero_offset: None,
+            min_counts: 0,
+            max_counts: POSITION_MAX,
+            inverted: false,
+            free_rotation: false,
+            calibrated: false,
+            rest_counts: None,
+            zero_counts: CENTRE,
+        }
+    }
+
+    /// Counts in the joint's sense: flipped for a reversed servo.
+    pub fn degrees_of(&self, counts: i32) -> f32 {
+        let d = counts_to_degrees(counts - self.zero_counts + CENTRE);
+        if self.inverted {
+            -d
+        } else {
+            d
+        }
+    }
+
+    pub fn counts_of(&self, degrees: f32) -> i32 {
+        degrees_to_counts(if self.inverted { -degrees } else { degrees }) + self.zero_counts
+            - CENTRE
+    }
+
+    /// The travel in degrees, low to high, in the joint's sense.
+    pub fn travel_degrees(&self) -> (f32, f32) {
+        let a = self.degrees_of(self.min_counts);
+        let b = self.degrees_of(self.max_counts);
+        (a.min(b), a.max(b))
+    }
+
+    pub fn clamp_counts(&self, counts: i32) -> i32 {
+        if self.free_rotation {
+            counts.clamp(0, POSITION_MAX)
+        } else {
+            counts.clamp(self.min_counts, self.max_counts)
+        }
+    }
+}
+
+/// How the servos' own position loop is set. Written into each servo's own settings.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum Strength {
+    /// Half the factory proportional gain. This is what LeRobot, the reference software for the
+    /// SO-101, writes into this arm's servos "to avoid shakiness": the joints stop without ringing.
+    /// A softer loop sags a little more under load (the hold trim takes that out) and answers more
+    /// slowly, which is why it is a choice and not the default.
+    Smooth,
+    /// The factory settings: the servo's own position loop, and it backs off to 20 % after two
+    /// seconds over 80 % load. Brisk; with stops planned on the servo's own ramp it has nothing to
+    /// ring about.
+    #[default]
+    Normal,
+    /// Factory gains with more damping, full torque, and the load-based back-off disabled so the
+    /// arm never goes weak mid-move. No integral term: a version with one bounced and hunted on a
+    /// real arm. The temperature (70 °C) and current protections stay.
+    Strong,
+}
+
+/// The servo registers one strength setting writes (all EEPROM, written only when they differ).
+pub struct StrengthProfile {
+    pub p: u8,
+    pub d: u8,
+    pub i: u8,
+    pub integral_limit: u8,
+    pub min_start_torque: u8,
+    pub overload_torque: u8,
+    pub protect_torque: u8,
+    pub protect_time: u8,
+}
+
+impl Strength {
+    pub fn profile(self) -> StrengthProfile {
+        match self {
+            Strength::Smooth => StrengthProfile {
+                p: 16,
+                d: 32,
+                i: 0,
+                integral_limit: 0,
+                min_start_torque: 16,
+                overload_torque: 80,
+                protect_torque: 20,
+                protect_time: 200,
+            },
+            Strength::Normal => StrengthProfile {
+                p: 32,
+                d: 32,
+                i: 0,
+                integral_limit: 0,
+                min_start_torque: 16,
+                overload_torque: 80,
+                protect_torque: 20,
+                protect_time: 200,
+            },
+            Strength::Strong => StrengthProfile {
+                p: 32,
+                d: 48,
+                i: 0,
+                integral_limit: 0,
+                min_start_torque: 16,
+                overload_torque: 100,
+                protect_torque: 50,
+                protect_time: 250,
+            },
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Strength::Smooth => "Smooth",
+            Strength::Normal => "Factory",
+            Strength::Strong => "Strong",
+        }
+    }
+}
+
+impl StrengthProfile {
+    /// (register, value) pairs, one byte each.
+    pub fn registers(&self) -> Vec<(u8, u8)> {
+        vec![
+            (REG_P_GAIN, self.p),
+            (REG_D_GAIN, self.d),
+            (REG_I_GAIN, self.i),
+            (REG_MIN_START_TORQUE, self.min_start_torque),
+            (REG_INTEGRAL_LIMIT, self.integral_limit),
+            (REG_PROTECT_TORQUE, self.protect_torque),
+            (REG_PROTECT_TIME, self.protect_time),
+            (REG_OVERLOAD_TORQUE, self.overload_torque),
+            // Not tuning but timing, the same in every setting: answer at once instead of after 0.5 ms.
+            (REG_RETURN_DELAY, 0),
+        ]
+    }
+}
+
+/// How one leader joint drives one follower joint.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PairMode {
+    /// Copy the angle: the two joints have the same geometry (the five arm joints).
+    Degrees,
+    /// Scale the leader's measured travel onto the follower's (a trigger driving a jaw).
+    Range,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LeaderPair {
+    pub leader: ServoCal,
+    pub mode: PairMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct LeaderConfig {
+    /// A second serial port, or empty when the leader shares the follower's bus (with its own IDs).
+    pub port: String,
+    /// One entry per follower servo, in the same order.
+    pub pairs: Vec<LeaderPair>,
+}
+
+/// Every field has a default, so a file from an older or newer version still loads.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ArmConfig {
+    pub name: String,
+    pub servos: Vec<ServoCal>,
+    pub leader: Option<LeaderConfig>,
+    /// The last port that worked, tried first next time.
+    pub last_port: String,
+    /// Interface text size, 1.0 = normal. Remembered so an operator sets it once.
+    pub ui_scale: f32,
+    pub light_theme: bool,
+    pub strength: Strength,
+    /// Bumped when the tuning choices change, so a saved choice from before is not carried over.
+    /// A file without it is from before there was one.
+    #[serde(default)]
+    pub strength_version: u8,
+    /// A joint that settles short of where it was told to stand is nudged the rest of the way.
+    pub precise_hold: bool,
+    /// A servo that cuts out (power dip, overload protection) is held again by itself.
+    pub auto_recover: bool,
+    /// Which dance the Dance switch plays (an index into `dance::GENRES`).
+    #[serde(default)]
+    pub dance_genre: usize,
+    /// The area the Spray switch paints, and how.
+    #[serde(default)]
+    pub spray: SprayConfig,
+}
+
+/// Spray mode: how the three patches are painted.
+///
+/// (The first three are saved under names of their own, so that what an earlier version saved for
+/// them, when they meant something else and were smaller, is not taken for a choice made in this one.)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SprayConfig {
+    /// How many strokes it makes across at each place, and then as many again up and down.
+    #[serde(rename = "lines")]
+    pub strokes: usize,
+    /// How much of the biggest patch the arm can reach it paints: 0 half, 1 three quarters, 2 all.
+    #[serde(rename = "reach")]
+    pub size: usize,
+    /// How fast a stroke goes: 0 slow, 1 medium, 2 fast.
+    #[serde(rename = "pace")]
+    pub speed: usize,
+    /// How many loops (rest, front, left side, right side, rest) before it stops by itself; 0 for
+    /// until it is switched off.
+    pub coats: u32,
+    /// This arm's base counts up to the left, not to the right.
+    pub swap_sides: bool,
+    /// This arm's shoulder, elbow and wrist count the other way from what the rest pose says.
+    pub swap_updown: bool,
+    /// The two angles the base swings between over a whole loop, as its card shows them: the
+    /// front is half way between them.
+    pub pan_from: f32,
+    pub pan_to: f32,
+    /// Where the wrist's roll is turned to while the left side is painted, and the right; and
+    /// where the gripper is when it is open: degrees, as the joints' cards show them.
+    pub roll_left: f32,
+    pub roll_right: f32,
+    pub grip_open: f32,
+}
+
+impl Default for SprayConfig {
+    fn default() -> Self {
+        Self {
+            strokes: 12,
+            size: 2,
+            speed: 1,
+            coats: 0,
+            swap_sides: false,
+            swap_updown: false,
+            pan_from: -35.5,
+            pan_to: 40.0,
+            roll_left: 70.8,
+            roll_right: -122.9,
+            grip_open: 46.0,
+        }
+    }
+}
+
+/// A choice saved before this version is replaced by the default (Factory), unless it was Strong
+/// chosen in the version just before.
+pub const STRENGTH_VERSION: u8 = 4;
+
+impl Default for ArmConfig {
+    fn default() -> Self {
+        Self {
+            name: "SO-101".into(),
+            servos: Vec::new(),
+            leader: None,
+            last_port: String::new(),
+            ui_scale: 1.0,
+            light_theme: false,
+            strength: Strength::Normal,
+            strength_version: STRENGTH_VERSION,
+            precise_hold: true,
+            auto_recover: true,
+            dance_genre: 0,
+            spray: SprayConfig::default(),
+        }
+    }
+}
+
+impl ArmConfig {
+    pub fn path() -> PathBuf {
+        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        base.join("servoctl").join("arm.json")
+    }
+
+    /// A file that does not parse is set aside as `arm.json.broken` rather than silently replaced,
+    /// so a calibration is never lost to a half-written file or a stray edit.
+    pub fn load() -> Self {
+        let path = Self::path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(config) => config.sanitised(),
+                Err(e) => {
+                    let broken = path.with_extension("json.broken");
+                    log::warn!(
+                        "{} could not be read ({e}); moved to {}",
+                        path.display(),
+                        broken.display()
+                    );
+                    let _ = std::fs::rename(&path, &broken);
+                    Self::default()
+                }
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Nothing in the file can make a joint unsafe: limits are kept in range and in order.
+    fn sanitised(mut self) -> Self {
+        for s in &mut self.servos {
+            s.min_counts = s.min_counts.clamp(0, POSITION_MAX);
+            s.max_counts = s.max_counts.clamp(0, POSITION_MAX);
+            if s.min_counts > s.max_counts {
+                std::mem::swap(&mut s.min_counts, &mut s.max_counts);
+            }
+            if s.min_counts == s.max_counts {
+                s.min_counts = 0;
+                s.max_counts = POSITION_MAX;
+                s.calibrated = false;
+            }
+        }
+        self.ui_scale = if self.ui_scale.is_finite() {
+            self.ui_scale.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        if self.strength_version < STRENGTH_VERSION {
+            // Smooth was the default for one version and made the arm answer slowly; before that the
+            // choices meant other settings altogether. Only a Strong picked in that last version is kept.
+            if !(self.strength_version == 3 && self.strength == Strength::Strong) {
+                self.strength = Strength::Normal;
+            }
+            self.strength_version = STRENGTH_VERSION;
+        }
+        self
+    }
+
+    /// Written to a temporary file first and renamed into place, so a crash or a power cut mid-write
+    /// leaves the previous file intact rather than an empty one.
+    pub fn save(&self) -> Result<()> {
+        // The tests run many arms at once and must neither fight over the file nor touch a real one.
+        if cfg!(test) {
+            return Ok(());
+        }
+        let path = Self::path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn ids(&self) -> Vec<u8> {
+        self.servos.iter().map(|s| s.id).collect()
+    }
+
+    pub fn find(&self, id: u8) -> Option<&ServoCal> {
+        self.servos.iter().find(|s| s.id == id)
+    }
+
+    pub fn find_mut(&mut self, id: u8) -> Option<&mut ServoCal> {
+        self.servos.iter_mut().find(|s| s.id == id)
+    }
+
+    /// Add a scanned servo the arm does not have yet, named by its position in the arm.
+    pub fn add_servo(&mut self, id: u8) {
+        if self.find(id).is_some() {
+            return;
+        }
+        let name = DEFAULT_NAMES
+            .get(self.servos.len())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("servo_{id}"));
+        self.servos.push(ServoCal::new(id, &name));
+        if let Some(leader) = &mut self.leader {
+            while leader.pairs.len() < self.servos.len() {
+                let idx = leader.pairs.len();
+                let mode = if self.servos[idx].name == "gripper" {
+                    PairMode::Range
+                } else {
+                    PairMode::Degrees
+                };
+                leader.pairs.push(LeaderPair {
+                    leader: ServoCal::new(0, &self.servos[idx].name),
+                    mode,
+                });
+            }
+        }
+    }
+
+    pub fn remove_servo(&mut self, id: u8) {
+        if let Some(i) = self.servos.iter().position(|s| s.id == id) {
+            self.servos.remove(i);
+            if let Some(leader) = &mut self.leader {
+                if i < leader.pairs.len() {
+                    leader.pairs.remove(i);
+                }
+            }
+        }
+    }
+
+    pub fn ensure_leader(&mut self) -> &mut LeaderConfig {
+        if self.leader.is_none() {
+            let pairs = self
+                .servos
+                .iter()
+                .map(|s| LeaderPair {
+                    leader: ServoCal::new(0, &s.name),
+                    mode: if s.name == "gripper" {
+                        PairMode::Range
+                    } else {
+                        PairMode::Degrees
+                    },
+                })
+                .collect();
+            self.leader = Some(LeaderConfig {
+                port: String::new(),
+                pairs,
+            });
+        }
+        self.leader.as_mut().unwrap()
+    }
+}
+
+/// The follower goal, in counts, for one leader reading.
+pub fn map_pair(leader: &ServoCal, follower: &ServoCal, mode: PairMode, leader_counts: i32) -> i32 {
+    match mode {
+        PairMode::Degrees => {
+            follower.clamp_counts(follower.counts_of(leader.degrees_of(leader_counts)))
+        }
+        PairMode::Range => {
+            let (l_lo, l_hi) = leader.travel_degrees();
+            let (f_lo, f_hi) = follower.travel_degrees();
+            let span = (l_hi - l_lo).max(1e-3);
+            let t = ((leader.degrees_of(leader_counts) - l_lo) / span).clamp(0.0, 1.0);
+            follower.clamp_counts(follower.counts_of(f_lo + t * (f_hi - f_lo)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_file_cannot_make_a_joint_unsafe() {
+        let mut config = ArmConfig::default();
+        config.add_servo(1);
+        config.add_servo(2);
+        {
+            let a = config.find_mut(1).unwrap();
+            a.min_counts = 3000;
+            a.max_counts = 1000; // the wrong way round
+            a.calibrated = true;
+            let b = config.find_mut(2).unwrap();
+            b.min_counts = 9999; // out of range, and equal after clamping
+            b.max_counts = 9999;
+            b.calibrated = true;
+        }
+        config.ui_scale = f32::NAN;
+        let fixed = config.sanitised();
+        let a = fixed.find(1).unwrap();
+        assert_eq!((a.min_counts, a.max_counts), (1000, 3000));
+        let b = fixed.find(2).unwrap();
+        assert!(!b.calibrated);
+        assert_eq!((b.min_counts, b.max_counts), (0, POSITION_MAX));
+        assert_eq!(fixed.ui_scale, 1.0);
+    }
+
+    #[test]
+    fn the_withdrawn_strength_profile_is_not_carried_over() {
+        // Saved by a build that had no version at all, by an old one, and by the one that defaulted to Smooth.
+        for text in [
+            r#"{"name":"x","servos":[],"strength":"Strong"}"#,
+            r#"{"name":"x","servos":[],"strength":"Strong","strength_version":2}"#,
+            r#"{"name":"x","servos":[],"strength":"Smooth","strength_version":3}"#,
+        ] {
+            let config: ArmConfig = serde_json::from_str(text).unwrap();
+            let fixed = config.sanitised();
+            assert_eq!(fixed.strength, Strength::Normal, "{text}");
+            assert_eq!(fixed.strength_version, STRENGTH_VERSION);
+        }
+        for kept in [
+            r#"{"name":"x","servos":[],"strength":"Strong","strength_version":3}"#,
+            r#"{"name":"x","servos":[],"strength":"Smooth","strength_version":4}"#,
+        ] {
+            let config: ArmConfig = serde_json::from_str(kept).unwrap();
+            assert_ne!(config.sanitised().strength, Strength::Normal, "{kept}");
+        }
+        assert!(ArmConfig::default().precise_hold);
+    }
+
+    #[test]
+    fn an_older_file_with_missing_fields_still_loads() {
+        let text = r#"{"name":"old","servos":[{"id":3,"name":"elbow"}]}"#;
+        let config: ArmConfig = serde_json::from_str(text).unwrap();
+        assert_eq!(config.servos[0].id, 3);
+        assert_eq!(config.servos[0].max_counts, POSITION_MAX);
+        assert_eq!(config.ui_scale, 1.0);
+    }
+
+    #[test]
+    fn inverted_servo_flips_degrees_and_counts() {
+        let mut cal = ServoCal::new(1, "x");
+        cal.inverted = true;
+        assert!((cal.degrees_of(2048 + 114) + 10.02).abs() < 0.05);
+        assert_eq!(cal.counts_of(-10.02), 2048 + 114);
+    }
+
+    #[test]
+    fn range_pair_scales_a_trigger_onto_a_jaw() {
+        let mut leader = ServoCal::new(1, "trigger");
+        leader.min_counts = degrees_to_counts(0.0);
+        leader.max_counts = degrees_to_counts(45.0);
+        let mut follower = ServoCal::new(6, "gripper");
+        follower.min_counts = degrees_to_counts(-10.0);
+        follower.max_counts = degrees_to_counts(100.0);
+        let half = map_pair(&leader, &follower, PairMode::Range, degrees_to_counts(22.5));
+        assert!((counts_to_degrees(half) - 45.0).abs() < 0.2);
+        let past = map_pair(&leader, &follower, PairMode::Range, degrees_to_counts(80.0));
+        assert_eq!(past, follower.max_counts);
+    }
+
+    #[test]
+    fn degrees_pair_copies_and_clamps() {
+        let leader = ServoCal::new(1, "pan");
+        let mut follower = ServoCal::new(1, "pan");
+        follower.min_counts = degrees_to_counts(-30.0);
+        follower.max_counts = degrees_to_counts(30.0);
+        assert_eq!(
+            map_pair(
+                &leader,
+                &follower,
+                PairMode::Degrees,
+                degrees_to_counts(10.0)
+            ),
+            degrees_to_counts(10.0)
+        );
+        assert_eq!(
+            map_pair(
+                &leader,
+                &follower,
+                PairMode::Degrees,
+                degrees_to_counts(50.0)
+            ),
+            follower.max_counts
+        );
+    }
+}
