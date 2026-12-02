@@ -1,0 +1,14 @@
+servoctl for Windows — building the .exe (one time, about 5 minutes)
+
+If servoctl.exe is already in this folder, ignore this file and double-click it.
+
+1. Install Rust: open https://rustup.rs and run the installer (keep the defaults;
+   it will offer to install the Visual Studio build tools — say yes).
+2. Double-click BUILD.cmd in this folder. It compiles the program and puts
+   servoctl.exe right here. Then double-click servoctl.exe.
+
+That is all. Rust can be uninstalled afterwards; the .exe does not need it.
+
+Alternative without installing anything: download servoctl.exe from this
+version's GitHub Release:
+https://github.com/wolfsenberg/servoctl/releases/tag/v1.0.0-beta.23
