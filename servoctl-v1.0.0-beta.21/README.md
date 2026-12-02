@@ -1,0 +1,159 @@
+<h1 align="center">
+  <img src="assets/icon-256.png" alt="servoctl" width="128">
+  <br>
+  servoctl
+</h1>
+
+<p align="center">
+  A small, fast controller for Feetech STS servo arms. SO-101 first.
+</p>
+
+<p align="center">
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/license-MIT-1A1916?style=flat-square&amp;labelColor=555555" alt="License: MIT" height="20"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-stable-1A1916?style=flat-square&amp;logo=rust&amp;logoColor=white&amp;labelColor=555555" alt="Rust stable" height="20"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/egui-0.29-1A1916?style=flat-square&amp;labelColor=555555" alt="egui 0.29" height="20"></a>
+  <a href="../.github/workflows/build.yml"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-1A1916?style=flat-square&amp;labelColor=555555" alt="Platform: Linux and Windows" height="20"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/stage-1.0.0--beta.21-C2361C?style=flat-square&amp;labelColor=555555" alt="Stage: 1.0.0-beta.21" height="20"></a>
+</p>
+
+servoctl sets up and calibrates each servo of a Feetech STS arm (LeRobot SO-101 and the like), drives the arm from the keyboard, or mirrors a leader arm onto a follower. It is one executable for Linux and Windows, with no runtime to install.
+
+The engine was rebuilt for the 1.0 betas. It is tested against a simulated servo that lags, sags and stalls like a real one, and over a real serial port against a servo emulator. It has not yet been validated on a physical arm: the first thing to do with one is **Setup → Hardware report**.
+
+## Features
+
+- **Control loop:** 100 Hz on its own thread. Every servo is read in one sync read and every goal sent in one sync write per tick. The path is planned here, not in the servo: each joint has a setpoint with limited acceleration, a brisker stop and a slow-down into its limits, streamed every tick. A setpoint is never more than 8° ahead of its joint.
+- **Keyboard jog:** Real key press/release, with the goal on the wire a fraction of a millisecond after the key event. Several joints at once; hold Shift for a quarter of the speed.
+- **Calibration:** By hand (move each joint to both ends) or automatically (each joint runs slowly and gently to both ends). Either way it is measured in the servo's own frame and stored with one verified write: 0° in the middle of the travel, limits 2° inside each end. Per-joint tools re-measure one joint, choose another pose as 0° and check or reverse its direction.
+- **Hardware report:** One button writes down every register of every servo, how long the bus takes to answer, how the firmware applies a zero offset, and what each joint does on a 3° step.
+- **Self-repair:** A servo that cuts out is held again (three times a minute at most, never while hot), a tripped protection is reset, and settings that would stop a servo working are repaired on connect. **Check & fix** tests every joint and gives each one word: *Works*, *Repaired* or *Needs you*.
+- **Ends at rest:** Whatever goes wrong outside Dance and Spray (a motor that cuts out, a lost board, a lost leader arm), every held joint goes back to its rest pose, unhurried. Only the stop overrides it. Dance and Spray are latches: a motor that fails there is put right and they carry on.
+- **Leader → follower:** A second arm, moved by hand, drives the first, joint for joint or range-mapped (trigger → jaw), on the same bus or a second serial port.
+- **Rest, Dance and Spray:** One click (or `End`) takes the arm to its rest pose. Dance is a latch with five dances (Hip-hop, Disco, Waltz, Robot, Salsa) plus a slow **Full range** test. Spray paints what is in front of the arm, then goes round its left side and its right: each place twice over, crosswise, twelve strokes each way, every stroke worked out from the SO-101's published measurements; the gripper opens while it sprays and the wrist turns for the side being painted. If a motor or the board drops out, it waits and takes up again at the pass it was on. The Spray tab shows it live in three dimensions: the arm drawn from what its servos read, the thing as a mesh, the strokes to come and what has been sprayed so far. Drag it round, zoom it, or give it a window of its own.
+- **Servo tuning:** *Factory*, *Smooth* (the LeRobot setting, for joints that shake) or *Strong*. **Hold exactly** adds a slow integral so a joint carrying weight stands within 4° of its goal.
+- **Health:** Load in % on each card, overload, temperature (over 60 °C) and voltage (under 4.5 V) called out, and a diagnosis on the status line for a joint that was sent somewhere and did not move.
+- **Plug and play:** Watches for a USB serial board, connects to the one with servos, reconnects after an unplug and finds servos plugged into a bare board. On Linux it detects "Permission denied" and offers a one-click fix (udev rule + `dialout`, via `pkexec`).
+- **Setup:** Scan the bus, renumber new servos (they all ship as ID 1), identify a servo by wiggling it, name and reorder joints. `--mock` runs everything on a simulated bus.
+
+## Screenshots
+
+Captured from the simulated arm. Click a preview to open the full image.
+
+| Main screen | Calibrate |
+| --- | --- |
+| [<img src="docs/img/g1.png" alt="Main screen with a card per joint, load and status" width="400">](docs/img/g1.png) | [<img src="docs/img/g13.png" alt="The Calibrate tab" width="400">](docs/img/g13.png) |
+| **Dance** | **Spray** |
+| [<img src="docs/img/g21.png" alt="The Dance latch on, with the Dance box" width="400">](docs/img/g21.png) | [<img src="docs/img/g25.png" alt="The Spray tab" width="400">](docs/img/g25.png) |
+
+## Getting started
+
+There are three ways to run servoctl. Pick the first one that fits:
+
+| Way | Best for | You need |
+| --- | --- | --- |
+| [Prebuilt binary](#prebuilt-binary) | Driving an arm right away | Linux or Windows |
+| [Try it without an arm](#try-it-without-an-arm) | Seeing the program first | Any build |
+| [From source](#build-from-source) | Changing the code | Rust, plus `libudev-dev` on Linux |
+
+Plug the servo board in before or after opening the program; it connects by itself.
+
+### Prebuilt binary
+
+Download `servoctl` (Linux) or `servoctl.exe` (Windows) from this version's release: [v1.0.0-beta.21](https://github.com/wolfsenberg/servoctl/releases/tag/v1.0.0-beta.21). The GitHub Actions workflow builds both from this folder's source and attaches them to the release.
+
+- **Windows:** double-click `servoctl.exe`. If Windows shows *"Windows protected your PC"*, click **More info**, then **Run anyway**. The CH340/CP210x driver the adapter already uses is all it needs.
+- **Linux:** the first time, run [`linux/run.sh`](linux/run.sh) next to the binary. It makes the file runnable and, with your password, installs the udev rule in [`linux/60-servoctl.rules`](linux/60-servoctl.rules) and adds you to `dialout`. After that, run `./servoctl`.
+
+This is a beta. Do these three things first, in this order:
+
+1. **Setup** tab, bottom: **Hardware report**. Put the arm at rest and click it; it saves a text file next to the program.
+2. **Calibrate** tab: **Calibrate by hand** (or **Self-calibrate**, then **Do the rest by hand**).
+3. Try the keys on each card. `Space` stops everything, always.
+
+### Try it without an arm
+
+```sh
+servoctl --mock
+```
+
+Six simulated servos that you can calibrate and drive without hardware.
+
+### Build from source
+
+Requirements:
+
+- Rust stable ([rustup.rs](https://rustup.rs))
+- On Debian/Ubuntu: `sudo apt install libudev-dev pkg-config`
+- On Windows: the Visual Studio build tools the Rust installer offers
+
+```sh
+git clone https://github.com/wolfsenberg/servoctl.git
+cd servoctl/servoctl-v1.0.0-beta.21
+cargo build --release
+```
+
+The binary is `target/release/servoctl` (`target\release\servoctl.exe` on Windows).
+
+| To | Run |
+| --- | --- |
+| Search for a board and connect | `servoctl` |
+| Stick to one port | `servoctl --port /dev/ttyACM0` (`COM7` on Windows) |
+| Run on a simulated bus | `servoctl --mock` |
+| List serial ports (Linux) | `servoctl --list` |
+| Verbose log | `RUST_LOG=debug servoctl` |
+
+The arm's configuration (joint names and order, calibration, leader pairing) is saved in `~/.config/servoctl/arm.json` on Linux or `%APPDATA%\servoctl\arm.json` on Windows, with a `servoctl.log` beside it. Delete `arm.json` to start over.
+
+### Keys
+
+| Key | Does |
+| --- | --- |
+| `Q`/`A`, `W`/`S`, `E`/`D`, `R`/`F`, `T`/`G`, `Y`/`H` | Jog joints 1–6 (+/−) while held. Chord them. |
+| `↑` / `↓` | Jog the selected card. `Tab` / `Shift+Tab` select. |
+| `1` `2` `3` | Speed: 30, 120, 240 °/s |
+| `Shift` held | A quarter of the speed, for lining a joint up |
+| `0` or `Home` | Go to the calibrated zero of every joint, coordinated, while held |
+| `End` | Go to the saved rest pose, one press, coordinated; holds there |
+| `Space` | **STOP**: hold every servo, refuse motion |
+| `Enter` | Clear the stop |
+| `L` | Toggle leader-arm mode |
+| `F1` | Help window |
+| `F11` | Full screen (windowed is a fixed 1280 × 800) |
+
+### Safety
+
+STOP holds, it does not release; *Let go of all* is a separate button that asks first. Closing the program, disconnecting or losing window focus all leave the arm holding, and a held key is let go within 300 ms when the window stops confirming it. The loop never sends a goal outside the servo's calibrated limits, and a crash in the control loop leaves the servos holding with a message to restart. None of this replaces a physical cut to servo power within reach.
+
+## Development
+
+| Command | What it does |
+| --- | --- |
+| `cargo run -- --mock` | Run against the simulated bus |
+| `cargo test --release` | Controller, motion, calibration, dance and spray tests on the simulated arm |
+| `cargo build --release` | Optimised, stripped binary in `target/release/` |
+
+CI ([.github/workflows/build.yml](../.github/workflows/build.yml)) runs the tests and builds on Ubuntu 22.04 and Windows, then attaches the binaries to the release when this version is tagged `v1.0.0-beta.21`.
+
+Project layout:
+
+- `src/main.rs`, `src/app.rs`, `src/theme.rs` — entry point and the egui interface
+- `src/controller.rs`, `src/motion.rs` — the 100 Hz control loop and setpoint planning
+- `src/bus.rs`, `src/protocol.rs`, `src/sim.rs` — serial bus, Feetech STS protocol and the simulated servo
+- `src/calib.rs`, `src/arm.rs`, `src/diag.rs` — calibration, arm model and the hardware report
+- `src/dance.rs`, `src/spray.rs` — dances and spray paths
+- `src/scene.rs` — the live three-dimensional picture on the Spray tab
+- `linux/` — first-run helper and udev rule
+- `assets/` — icon and bundled fonts
+- `docs/img/` — screenshots used by the guide
+
+## Documentation
+
+- [GUIDE.md](GUIDE.md) — connecting, calibrating, moving the arm and using a leader arm, with pictures
+- [ARCHITECTURE.md](ARCHITECTURE.md) — how it works inside
+- [DESIGN.md](DESIGN.md) — why it looks and behaves the way it does
+- [AUDIT.md](AUDIT.md) — supported hardware and systems, and what has and has not been verified
+- [CHANGELOG.md](CHANGELOG.md) — release history
+
+## License
+
+MIT, as declared in [Cargo.toml](Cargo.toml). Bundled fonts keep their own licenses: [Inter](assets/LICENSE-Inter.txt) and [JetBrains Mono](assets/LICENSE-JetBrainsMono.txt).
