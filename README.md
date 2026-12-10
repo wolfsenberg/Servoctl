@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="servoctl-v1.0.0-beta.41/assets/icon-256.png" alt="servoctl" width="128">
+  <img src="servoctl-v1.0.0-beta.43/assets/icon-256.png" alt="servoctl" width="128">
   <br>
   servoctl
 </h1>
@@ -9,10 +9,10 @@
 </p>
 
 <p align="center">
-  <a href="servoctl-v1.0.0-beta.41/Cargo.toml"><img src="https://img.shields.io/badge/license-MIT-1A1916?style=flat-square&amp;labelColor=555555" alt="License: MIT" height="20"></a>
-  <a href="servoctl-v1.0.0-beta.41/Cargo.toml"><img src="https://img.shields.io/badge/Rust-stable-1A1916?style=flat-square&amp;logo=rust&amp;logoColor=white&amp;labelColor=555555" alt="Rust stable" height="20"></a>
+  <a href="servoctl-v1.0.0-beta.43/Cargo.toml"><img src="https://img.shields.io/badge/license-MIT-1A1916?style=flat-square&amp;labelColor=555555" alt="License: MIT" height="20"></a>
+  <a href="servoctl-v1.0.0-beta.43/Cargo.toml"><img src="https://img.shields.io/badge/Rust-stable-1A1916?style=flat-square&amp;logo=rust&amp;logoColor=white&amp;labelColor=555555" alt="Rust stable" height="20"></a>
   <a href=".github/workflows/build.yml"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-1A1916?style=flat-square&amp;labelColor=555555" alt="Platform: Linux and Windows" height="20"></a>
-  <a href="servoctl-v1.0.0-beta.41/"><img src="https://img.shields.io/badge/latest-1.0.0--beta.41-C2361C?style=flat-square&amp;labelColor=555555" alt="Latest: 1.0.0-beta.41" height="20"></a>
+  <a href="servoctl-v1.0.0-beta.43/"><img src="https://img.shields.io/badge/latest-1.0.0--beta.43-C2361C?style=flat-square&amp;labelColor=555555" alt="Latest: 1.0.0-beta.43" height="20"></a>
 </p>
 
 servoctl sets up and calibrates each servo of a Feetech STS arm (LeRobot SO-101 and the like), drives the arm from the keyboard, or mirrors a leader arm onto a follower. It is one executable for Linux and Windows, with no runtime to install.
@@ -23,7 +23,8 @@ This repository keeps every version of servoctl side by side. Each version lives
 
 | Version | Status | Folder | Download |
 | --- | --- | --- | --- |
-| **1.0.0-beta.41** | Latest · beta, not yet validated on a physical arm | [`servoctl-v1.0.0-beta.41/`](servoctl-v1.0.0-beta.41/) | [Release](https://github.com/wolfsenberg/servoctl/releases/tag/v1.0.0-beta.41) |
+| **1.0.0-beta.43** | Latest · beta, not yet validated on a physical arm | [`servoctl-v1.0.0-beta.43/`](servoctl-v1.0.0-beta.43/) | [Release](https://github.com/wolfsenberg/servoctl/releases/tag/v1.0.0-beta.43) |
+| 1.0.0-beta.41 | Older beta | [`servoctl-v1.0.0-beta.41/`](servoctl-v1.0.0-beta.41/) | [Release](https://github.com/wolfsenberg/servoctl/releases/tag/v1.0.0-beta.41) |
 | 1.0.0-beta.25 | Older beta | [`servoctl-v1.0.0-beta.25/`](servoctl-v1.0.0-beta.25/) | [Release](https://github.com/wolfsenberg/servoctl/releases/tag/v1.0.0-beta.25) |
 | 1.0.0-beta.23 | Older beta | [`servoctl-v1.0.0-beta.23/`](servoctl-v1.0.0-beta.23/) | [Release](https://github.com/wolfsenberg/servoctl/releases/tag/v1.0.0-beta.23) |
 | 1.0.0-beta.21 | Older beta | [`servoctl-v1.0.0-beta.21/`](servoctl-v1.0.0-beta.21/) | [Release](https://github.com/wolfsenberg/servoctl/releases/tag/v1.0.0-beta.21) |
@@ -40,7 +41,7 @@ What changed between versions is in each folder's `CHANGELOG.md`.
 
 ```sh
 git clone https://github.com/wolfsenberg/servoctl.git
-cd servoctl/servoctl-v1.0.0-beta.41
+cd servoctl/servoctl-v1.0.0-beta.43
 cargo build --release
 ```
 
