@@ -1,0 +1,8 @@
+# The Windows program carries its C runtime inside it, so that it needs nothing installed on
+# the computer it is taken to (no Visual C++ redistributable, no MinGW DLLs): only what every
+# Windows 10 and 11 has.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]
