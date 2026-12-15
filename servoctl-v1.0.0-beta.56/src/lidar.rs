@@ -1,0 +1,981 @@
+//! The LiDAR: a 2D laser scanner at the arm's base, watching a plane level with the table the
+//! arm stands on, and the guard that holds the arm while anything is inside its fields.
+//!
+//! For now the scanner is simulated (`World`): people walk in and out of the cell, objects are
+//! put down and taken away, and the scan is worked out beam by beam from where they really are,
+//! with the noise, the gaps and the stray returns a real scanner has. The guard (`Guard`) does
+//! not know any of that: it is given scans, as it will be given them by the real scanner, and
+//! decides from the points alone. Swapping the simulation for a real LiDAR is swapping where the
+//! scans come from (see LIDAR.md).
+//!
+//! The defaults are a SLAMTEC RPLIDAR C1's: ten scans a second, 500 points a scan (0.72°
+//! apart), 0.05 to 12 m, ±30 mm.
+//!
+//! **The fields.** Three rings round the arm's base, worked out the way ISO 13855 works out how
+//! far from a hazard a protective device must see a person (S = K × T + C):
+//!
+//! - the **reach**: as far as any part of the arm can get from its base, its tool at full
+//!   stretch. This is the motion range the arm must not share with anyone;
+//! - the **protective field**: the reach, plus as far as a person walking at 1.6 m/s (the
+//!   standard's K) gets in the time it takes to see them in two scans running, for the program to
+//!   hear of it, and for the arm to stop (T), plus the LiDAR's own error. Anything in it, and the
+//!   arm is held where it is: by the time a person walking in could reach anything the arm can,
+//!   it has stopped;
+//! - the **warning field**: 0.3 m further out. Anything in it is shown and said, and nothing more.
+//!
+//! The booth the arm paints into, when there is one, is a fixed part of the cell: its walls are
+//! seen, and are no one, so the fields stop at its front.
+//!
+//! **What holds the arm.** A cluster of at least three points next to each other (a single stray
+//! return is not a person), inside the protective field, in two scans running. It goes on by
+//! itself when the protective field has been clear for a whole second. A scanner that stops
+//! sending scans holds the arm too (`SILENT_S`): a guard that cannot see is not a guard.
+
+use std::f32::consts::TAU;
+
+/// Scans a second.
+pub const SCAN_HZ: f32 = 10.0;
+/// Points a scan, all the way round.
+pub const BEAMS: usize = 500;
+/// What the scanner sees, from and to (metres).
+pub const RANGE_LEAST_M: f32 = 0.05;
+pub const RANGE_MOST_M: f32 = 12.0;
+/// How far a reading is off, at random (one standard deviation), and at the most (the
+/// datasheet's figure, counted into the fields).
+pub const NOISE_M: f32 = 0.01;
+pub const ACCURACY_M: f32 = 0.03;
+/// The share of beams that come back with nothing, and that come back from nothing (dust, a
+/// glint): the guard must not be fooled by either.
+pub const DROPOUT: f32 = 0.01;
+pub const SPECKLE: f32 = 0.002;
+/// How fast a person is taken to come at the arm (ISO 13855's K, metres a second).
+pub const APPROACH_M_S: f32 = 1.6;
+/// In how many scans running a thing must be seen before the arm is held for it.
+pub const CONFIRM_SCANS: u32 = 2;
+/// From a scan to the arm being told (the control loop and the bus), and from then until it has
+/// stopped (seconds). The arm's servos hold where they are told at once; a tenth of a second
+/// is the most a loaded joint takes to come to a stand from the speed it sprays at.
+pub const LOOP_S: f32 = 0.02;
+pub const ARM_STOP_S: f32 = 0.1;
+/// How much further out than the protective field the warning field goes (metres).
+pub const WARN_MORE_M: f32 = 0.3;
+/// How long the protective field must be clear before the arm goes on (seconds).
+pub const CLEAR_S: f64 = 1.0;
+/// A scanner silent this long (three and a half scans) holds the arm.
+pub const SILENT_S: f64 = 0.35;
+/// Points further apart than this are two things, not one; and fewer than this many in a row
+/// are noise.
+pub const CLUSTER_GAP_M: f32 = 0.08;
+pub const CLUSTER_LEAST: usize = 3;
+/// Inside this the points are the arm's own base and the scanner's mount: never anything else.
+pub const OWN_M: f32 = 0.1;
+/// How far in front of a fixed part of the cell its readings are still taken to be it.
+pub const FIXED_SPARE_M: f32 = 0.05;
+/// A thing at least this wide (metres) is spoken of as person-sized.
+pub const PERSON_SIZED_M: f32 = 0.2;
+
+/// Where a beam points: anticlockwise from straight ahead of the arm, seen from above.
+pub fn beam_angle(beam: usize) -> f32 {
+    beam as f32 * TAU / BEAMS as f32
+}
+
+/// Where a reading of `range` on `beam` is, in the arm's frame (x ahead, y to its left).
+pub fn point(beam: usize, range: f32) -> [f32; 2] {
+    let (sin, cos) = beam_angle(beam).sin_cos();
+    [range * cos, range * sin]
+}
+
+// -- the fields ---------------------------------------------------------------------------
+
+/// The fields round the arm (see the module's notes). Distances are from the base's axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fields {
+    pub reach: f32,
+    pub protect: f32,
+    pub warn: f32,
+    /// The booth: its front (metres ahead of the base) and how far it goes to the arm's left and
+    /// to its right. No field goes into it.
+    pub booth: Option<[f32; 3]>,
+    /// From a person stepping in to the arm standing still (seconds): the T of S = K × T + C.
+    pub response_s: f32,
+}
+
+/// Which field a point is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zone {
+    Protect,
+    Warn,
+    Outside,
+    /// The booth, a fixed part of the cell.
+    Booth,
+    /// The arm's own base.
+    Own,
+}
+
+impl Fields {
+    pub fn around(reach: f32, booth: Option<[f32; 3]>) -> Fields {
+        let response_s = CONFIRM_SCANS as f32 / SCAN_HZ + LOOP_S + ARM_STOP_S;
+        let protect = reach + APPROACH_M_S * response_s + ACCURACY_M;
+        Fields {
+            reach,
+            protect,
+            warn: protect + WARN_MORE_M,
+            booth,
+            response_s,
+        }
+    }
+
+    /// Whether `p` is the booth: its walls, and `FIXED_SPARE_M` in front of them, so that the
+    /// readings of its walls, which scatter by a centimetre or more either way, are never taken
+    /// for something in the field. (A real scanner's fields are drawn the same way, clear of
+    /// the fixed parts of the cell.)
+    pub fn in_booth(&self, p: [f32; 2]) -> bool {
+        self.booth.is_some_and(|[front, left, right]| {
+            p[0] >= front - FIXED_SPARE_M
+                && p[1] <= left + FIXED_SPARE_M
+                && p[1] >= -right - FIXED_SPARE_M
+        })
+    }
+
+    pub fn zone(&self, p: [f32; 2]) -> Zone {
+        let r = p[0].hypot(p[1]);
+        if r < OWN_M {
+            Zone::Own
+        } else if self.in_booth(p) {
+            Zone::Booth
+        } else if r <= self.protect {
+            Zone::Protect
+        } else if r <= self.warn {
+            Zone::Warn
+        } else {
+            Zone::Outside
+        }
+    }
+}
+
+// -- the simulated cell -------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Person,
+    Object,
+}
+
+/// Something in the cell, as the scan plane cuts it: a person's body at the height of the table
+/// (an ellipse, longest across their shoulders), or an object put down on it (a box).
+#[derive(Clone, Debug)]
+pub struct Body {
+    pub kind: Kind,
+    pub at: [f32; 2],
+    /// Which way it faces (radians, anticlockwise from straight ahead of the arm).
+    pub heading: f32,
+    /// Half its depth (along `heading`) and half its width.
+    pub half: [f32; 2],
+    walk: Option<Walk>,
+}
+
+/// Where a person walks: from point to point at `speed`, standing `linger` seconds at the one
+/// marked to linger at, and gone when the last is reached.
+#[derive(Clone, Debug)]
+struct Walk {
+    points: Vec<[f32; 2]>,
+    next: usize,
+    speed: f32,
+    stop_at: Option<usize>,
+    linger: f32,
+}
+
+impl Body {
+    fn person(at: [f32; 2], walk: Walk) -> Body {
+        Body {
+            kind: Kind::Person,
+            at,
+            heading: 0.0,
+            half: [0.13, 0.22],
+            walk: Some(walk),
+        }
+    }
+
+    /// Its outline, for the picture.
+    pub fn outline(&self) -> Vec<[f32; 2]> {
+        let (sin, cos) = self.heading.sin_cos();
+        let to_world = |u: f32, v: f32| [self.at[0] + u * cos - v * sin, self.at[1] + u * sin + v * cos];
+        match self.kind {
+            Kind::Person => (0..24)
+                .map(|k| {
+                    let a = k as f32 * TAU / 24.0;
+                    to_world(self.half[0] * a.cos(), self.half[1] * a.sin())
+                })
+                .collect(),
+            Kind::Object => [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                .into_iter()
+                .map(|(u, v)| to_world(u * self.half[0], v * self.half[1]))
+                .collect(),
+        }
+    }
+
+    /// Where a ray from the arm's base along `dir` (a unit vector) first meets it.
+    fn hit(&self, dir: [f32; 2]) -> Option<f32> {
+        // Into its own frame: the ray starts at -at, turned by -heading.
+        let (sin, cos) = (-self.heading).sin_cos();
+        let turn = |v: [f32; 2]| [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
+        let o = turn([-self.at[0], -self.at[1]]);
+        let d = turn(dir);
+        match self.kind {
+            Kind::Person => {
+                // An ellipse: scaled to a circle of radius 1.
+                let (o, d) = (
+                    [o[0] / self.half[0], o[1] / self.half[1]],
+                    [d[0] / self.half[0], d[1] / self.half[1]],
+                );
+                let a = d[0] * d[0] + d[1] * d[1];
+                let b = 2.0 * (o[0] * d[0] + o[1] * d[1]);
+                let c = o[0] * o[0] + o[1] * o[1] - 1.0;
+                let disc = b * b - 4.0 * a * c;
+                if disc < 0.0 {
+                    return None;
+                }
+                let t = (-b - disc.sqrt()) / (2.0 * a);
+                (t > 0.0).then_some(t)
+            }
+            Kind::Object => slab(o, d, [-self.half[0], -self.half[1]], [self.half[0], self.half[1]]),
+        }
+    }
+}
+
+/// Where a ray from `o` along `d` first meets the box from `lo` to `hi`, from outside it.
+fn slab(o: [f32; 2], d: [f32; 2], lo: [f32; 2], hi: [f32; 2]) -> Option<f32> {
+    let (mut near, mut far) = (f32::NEG_INFINITY, f32::INFINITY);
+    for k in 0..2 {
+        if d[k].abs() < 1e-9 {
+            if o[k] < lo[k] || o[k] > hi[k] {
+                return None;
+            }
+        } else {
+            let (a, b) = ((lo[k] - o[k]) / d[k], (hi[k] - o[k]) / d[k]);
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+        }
+    }
+    (near <= far && near > 0.0).then_some(near)
+}
+
+/// The cell round the arm, simulated: its walls, the booth, and whoever and whatever is in it.
+pub struct World {
+    /// The cell's walls: from behind the arm to ahead of it, from its right to its left (metres).
+    pub cell: [f32; 4],
+    pub booth: Option<[f32; 3]>,
+    pub bodies: Vec<Body>,
+    /// People come and go by themselves, now and then.
+    pub traffic: bool,
+    /// The scanner has failed: no scans come.
+    pub fault: bool,
+    seed: u64,
+    t: f64,
+    next_visit: f64,
+}
+
+/// How deep the booth is drawn and scanned (metres): only its front is ever seen.
+const BOOTH_DEEP_M: f32 = 0.6;
+
+impl World {
+    pub fn new(booth: Option<[f32; 3]>, seed: u64) -> World {
+        World {
+            cell: [-1.4, 2.2, -1.8, 1.8],
+            booth,
+            bodies: Vec::new(),
+            traffic: false,
+            fault: false,
+            seed: seed | 1,
+            t: 0.0,
+            next_visit: 2.0,
+        }
+    }
+
+    /// A number from 0 to 1, the same ones every time for the same seed.
+    fn rand(&mut self) -> f32 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        (self.seed >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    fn gauss(&mut self) -> f32 {
+        let (u, v) = (self.rand().max(1e-6), self.rand());
+        (-2.0 * u.ln()).sqrt() * (TAU * v).cos()
+    }
+
+    fn between(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.rand()
+    }
+
+    /// Whether a person may stand at `p`: inside the cell, clear of its walls, not in the
+    /// booth, and not where the arm's base is.
+    fn walkable(&self, p: [f32; 2]) -> bool {
+        let [x0, x1, y0, y1] = self.cell;
+        let in_booth = self.booth.is_some_and(|[front, left, right]| {
+            p[0] >= front - 0.25 && p[1] <= left + 0.25 && p[1] >= -right - 0.25
+        });
+        p[0] > x0 + 0.2 && p[0] < x1 - 0.2 && p[1] > y0 + 0.2 && p[1] < y1 - 0.2 && !in_booth
+            && p[0].hypot(p[1]) > 0.35
+    }
+
+    /// A point at the edge of the cell, the way `angle` points from the arm: where people come
+    /// in and go out.
+    fn door_at(&self, angle: f32) -> [f32; 2] {
+        let [x0, x1, y0, y1] = self.cell;
+        let d = [angle.cos(), angle.sin()];
+        let mut t = f32::INFINITY;
+        for (k, lo, hi) in [(0, x0, x1), (1, y0, y1)] {
+            if d[k] > 1e-6 {
+                t = t.min((hi - 0.25) / d[k]);
+            } else if d[k] < -1e-6 {
+                t = t.min((lo + 0.25) / d[k]);
+            }
+        }
+        [d[0] * t, d[1] * t]
+    }
+
+    /// An angle from the arm that points away from the booth, to the sides or behind.
+    fn open_angle(&mut self) -> f32 {
+        // (From 70° on the left round behind the arm to 70° on its right.)
+        let a = self.between(70f32.to_radians(), 290f32.to_radians());
+        a.rem_euclid(TAU)
+    }
+
+    /// A person comes in from the edge of the cell to a spot inside the protective field (where
+    /// a person working at the cell might come to look), stands there a few seconds, and goes.
+    pub fn send_person(&mut self, fields: &Fields) {
+        for _ in 0..40 {
+            let towards = self.open_angle();
+            let r = self.between(fields.reach + 0.1, fields.protect - 0.08);
+            let spot = [r * towards.cos(), r * towards.sin()];
+            let (a, b) = (self.between(-0.35, 0.35), self.between(-1.0, 1.0));
+            let from = self.door_at(towards + a);
+            let out = self.door_at(towards + b);
+            if self.walkable(spot) && self.walkable(from) && self.walkable(out) {
+                let speed = self.between(1.0, 1.5);
+                let linger = self.between(3.0, 6.0);
+                self.bodies.push(Body::person(
+                    from,
+                    Walk {
+                        points: vec![from, spot, out],
+                        next: 1,
+                        speed,
+                        stop_at: Some(1),
+                        linger,
+                    },
+                ));
+                return;
+            }
+        }
+    }
+
+    /// A person walks across the cell, never nearer the arm than the warning field: nothing
+    /// should be held up for them.
+    pub fn pass_by(&mut self, fields: &Fields) {
+        for _ in 0..40 {
+            let towards = self.open_angle();
+            let d = self.between(fields.warn + 0.15, fields.warn + 0.45);
+            let mid = [d * towards.cos(), d * towards.sin()];
+            let along = [-towards.sin(), towards.cos()];
+            let half = self.between(0.6, 1.2);
+            let a = [mid[0] - along[0] * half, mid[1] - along[1] * half];
+            let b = [mid[0] + along[0] * half, mid[1] + along[1] * half];
+            if self.walkable(a) && self.walkable(b) && self.walkable(mid) {
+                let speed = self.between(1.0, 1.6);
+                self.bodies.push(Body::person(
+                    a,
+                    Walk {
+                        points: vec![a, b],
+                        next: 1,
+                        speed,
+                        stop_at: None,
+                        linger: 0.0,
+                    },
+                ));
+                return;
+            }
+        }
+    }
+
+    /// Something is put down: a box of some size, somewhere between the arm and the cell's
+    /// walls, inside the fields or outside them.
+    pub fn drop_object(&mut self, fields: &Fields) {
+        for _ in 0..40 {
+            let towards = self.between(0.0, TAU);
+            let r = self.between(fields.reach * 0.7, fields.warn + 0.3);
+            let at = [r * towards.cos(), r * towards.sin()];
+            let half = [self.between(0.03, 0.15), self.between(0.03, 0.15)];
+            let clear_of_booth = !self.booth.is_some_and(|[front, left, right]| {
+                at[0] >= front - 0.2 && at[1] <= left + 0.2 && at[1] >= -right - 0.2
+            });
+            let [x0, x1, y0, y1] = self.cell;
+            if clear_of_booth
+                && r > OWN_M + 0.15
+                && at[0] > x0 + 0.2
+                && at[0] < x1 - 0.2
+                && at[1] > y0 + 0.2
+                && at[1] < y1 - 0.2
+            {
+                let heading = self.between(0.0, TAU);
+                self.bodies.push(Body {
+                    kind: Kind::Object,
+                    at,
+                    heading,
+                    half,
+                    walk: None,
+                });
+                return;
+            }
+        }
+    }
+
+    /// Everyone and everything out of the cell.
+    pub fn clear(&mut self) {
+        self.bodies.clear();
+    }
+
+    /// `dt` seconds pass: people walk, stand and go; and now and then someone comes in by
+    /// themselves, when people are let come and go.
+    pub fn step(&mut self, dt: f32, fields: &Fields) {
+        self.t += dt as f64;
+        for body in &mut self.bodies {
+            let Some(walk) = body.walk.as_mut() else {
+                continue;
+            };
+            if walk.next >= walk.points.len() {
+                continue;
+            }
+            if walk.stop_at == Some(walk.next - 1) && walk.linger > 0.0 {
+                walk.linger -= dt;
+                continue;
+            }
+            let to = walk.points[walk.next];
+            let d = [to[0] - body.at[0], to[1] - body.at[1]];
+            let left = d[0].hypot(d[1]);
+            let step = walk.speed * dt;
+            if left > 1e-6 {
+                body.heading = d[1].atan2(d[0]);
+            }
+            if left <= step {
+                body.at = to;
+                walk.next += 1;
+            } else {
+                body.at = [body.at[0] + d[0] / left * step, body.at[1] + d[1] / left * step];
+            }
+        }
+        self.bodies.retain(|b| {
+            b.walk
+                .as_ref()
+                .is_none_or(|w| w.next < w.points.len())
+        });
+        if self.traffic && self.t >= self.next_visit {
+            let people = self.bodies.iter().filter(|b| b.kind == Kind::Person).count();
+            if people < 3 {
+                if self.rand() < 0.35 {
+                    self.send_person(fields);
+                } else {
+                    self.pass_by(fields);
+                }
+            }
+            self.next_visit = self.t + self.between(5.0, 12.0) as f64;
+        }
+    }
+
+    /// One scan, beam by beam, as the scanner would send it: the nearest thing each beam meets,
+    /// with its noise; nothing on some beams, and a stray return on a few. None while the
+    /// scanner has failed.
+    pub fn scan(&mut self, at: f64) -> Option<Scan> {
+        if self.fault {
+            return None;
+        }
+        let [x0, x1, y0, y1] = self.cell;
+        let mut ranges = Vec::with_capacity(BEAMS);
+        for beam in 0..BEAMS {
+            let (sin, cos) = beam_angle(beam).sin_cos();
+            let dir = [cos, sin];
+            // The cell's walls, from inside.
+            let mut nearest = f32::INFINITY;
+            for (k, lo, hi) in [(0, x0, x1), (1, y0, y1)] {
+                if dir[k] > 1e-6 {
+                    nearest = nearest.min(hi / dir[k]);
+                } else if dir[k] < -1e-6 {
+                    nearest = nearest.min(lo / dir[k]);
+                }
+            }
+            if let Some([front, left, right]) = self.booth {
+                if let Some(t) = slab([0.0, 0.0], dir, [front, -right], [front + BOOTH_DEEP_M, left]) {
+                    nearest = nearest.min(t);
+                }
+            }
+            for body in &self.bodies {
+                if let Some(t) = body.hit(dir) {
+                    nearest = nearest.min(t);
+                }
+            }
+            let roll = self.rand();
+            let range = if roll < DROPOUT {
+                f32::NAN
+            } else if roll < DROPOUT + SPECKLE {
+                self.between(RANGE_LEAST_M, nearest.min(3.0))
+            } else {
+                nearest + NOISE_M * self.gauss()
+            };
+            ranges.push(if (RANGE_LEAST_M..=RANGE_MOST_M).contains(&range) {
+                range
+            } else {
+                f32::NAN
+            });
+        }
+        Some(Scan { at, ranges })
+    }
+}
+
+// -- the guard ----------------------------------------------------------------------------
+
+/// One scan: a range for every beam, in order round from straight ahead (NaN: nothing came
+/// back), and when it was taken (seconds, the control loop's clock).
+#[derive(Clone, Debug)]
+pub struct Scan {
+    pub at: f64,
+    pub ranges: Vec<f32>,
+}
+
+/// Points next to each other in a scan, taken to be one thing.
+#[derive(Clone, Debug)]
+pub struct Cluster {
+    /// (Kept for whoever reads the scans while the real LiDAR is brought up.)
+    #[allow(dead_code)]
+    pub points: Vec<[f32; 2]>,
+    /// The nearest of them to the arm's base, and how far its two ends are apart (metres).
+    pub nearest: f32,
+    pub size: f32,
+    /// The innermost field any of it is in.
+    pub zone: Zone,
+}
+
+/// Why the arm is held.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Why {
+    /// Something is inside the protective field: how wide it is, and how near the arm.
+    Inside { size: f32, distance: f32 },
+    /// No scans are coming.
+    Silent,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    Clear,
+    Warning { distance: f32 },
+    Stopped(Why),
+}
+
+/// Decides from scans alone whether the arm may move.
+pub struct Guard {
+    pub verdict: Verdict,
+    /// Scans running with something inside the protective field, and inside the warning field.
+    inside: u32,
+    near: u32,
+    /// Since when the protective field has been clear, while held.
+    clear_since: Option<f64>,
+    /// When the last scan came (or the guard was started).
+    last: f64,
+    /// The last scan's points and clusters, for the picture.
+    pub points: Vec<([f32; 2], Zone)>,
+    pub clusters: Vec<Cluster>,
+}
+
+impl Guard {
+    pub fn new(t: f64) -> Guard {
+        Guard {
+            verdict: Verdict::Clear,
+            inside: 0,
+            near: 0,
+            clear_since: None,
+            last: t,
+            points: Vec::new(),
+            clusters: Vec::new(),
+        }
+    }
+
+    pub fn holds(&self) -> bool {
+        matches!(self.verdict, Verdict::Stopped(_))
+    }
+
+    /// A scan came.
+    pub fn take(&mut self, scan: &Scan, fields: &Fields) {
+        self.last = scan.at;
+        self.points = scan
+            .ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.is_finite())
+            .map(|(beam, r)| {
+                let p = point(beam, *r);
+                (p, fields.zone(p))
+            })
+            .collect();
+        self.clusters = clusters(scan, fields);
+        let inside = self
+            .clusters
+            .iter()
+            .filter(|c| c.zone == Zone::Protect)
+            .min_by(|a, b| a.nearest.total_cmp(&b.nearest));
+        let near = self
+            .clusters
+            .iter()
+            .filter(|c| matches!(c.zone, Zone::Protect | Zone::Warn))
+            .map(|c| c.nearest)
+            .fold(f32::INFINITY, f32::min);
+        self.inside = if inside.is_some() { self.inside + 1 } else { 0 };
+        self.near = if near.is_finite() { self.near + 1 } else { 0 };
+        match inside {
+            Some(c) if self.inside >= CONFIRM_SCANS => {
+                self.verdict = Verdict::Stopped(Why::Inside {
+                    size: c.size,
+                    distance: c.nearest,
+                });
+                self.clear_since = None;
+            }
+            Some(c) if self.holds() => {
+                // (Still there: the arm stays held, and the figures follow it.)
+                if let Verdict::Stopped(Why::Inside { .. }) = self.verdict {
+                    self.verdict = Verdict::Stopped(Why::Inside {
+                        size: c.size,
+                        distance: c.nearest,
+                    });
+                }
+                self.clear_since = None;
+            }
+            _ if self.holds() => {
+                let since = *self.clear_since.get_or_insert(scan.at);
+                if scan.at - since >= CLEAR_S - 1e-6 {
+                    self.clear_since = None;
+                    self.verdict = self.free(near);
+                }
+            }
+            _ => self.verdict = self.free(near),
+        }
+    }
+
+    fn free(&self, near: f32) -> Verdict {
+        if self.near >= CONFIRM_SCANS && near.is_finite() {
+            Verdict::Warning { distance: near }
+        } else {
+            Verdict::Clear
+        }
+    }
+
+    /// Time passes (the control loop's clock): a scanner that has gone quiet holds the arm.
+    pub fn watch(&mut self, t: f64) {
+        if t - self.last > SILENT_S && self.verdict != Verdict::Stopped(Why::Silent) {
+            self.verdict = Verdict::Stopped(Why::Silent);
+            self.clear_since = None;
+            self.points.clear();
+            self.clusters.clear();
+        }
+    }
+}
+
+/// The scan's points grouped into things: beams next to each other whose points are less than
+/// `CLUSTER_GAP_M` apart, at least `CLUSTER_LEAST` of them. The arm's own base and the booth are
+/// left out.
+pub fn clusters(scan: &Scan, fields: &Fields) -> Vec<Cluster> {
+    let n = scan.ranges.len();
+    let at = |beam: usize| -> Option<[f32; 2]> {
+        let r = scan.ranges[beam % n];
+        if !r.is_finite() {
+            return None;
+        }
+        let p = point(beam % n, r);
+        match fields.zone(p) {
+            Zone::Own | Zone::Booth => None,
+            _ => Some(p),
+        }
+    };
+    // Begin where a cluster cannot run on from the end of the scan round to its start.
+    let start = (0..n)
+        .find(|b| at(*b).is_none())
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    let mut run: Vec<[f32; 2]> = Vec::new();
+    let close = |run: &mut Vec<[f32; 2]>, out: &mut Vec<Cluster>| {
+        if run.len() >= CLUSTER_LEAST {
+            let nearest = run
+                .iter()
+                .map(|p| p[0].hypot(p[1]))
+                .fold(f32::INFINITY, f32::min);
+            let (a, b) = (run[0], run[run.len() - 1]);
+            let size = (a[0] - b[0]).hypot(a[1] - b[1]);
+            let zone = run
+                .iter()
+                .map(|p| fields.zone(*p))
+                .min_by_key(|z| match z {
+                    Zone::Protect => 0,
+                    Zone::Warn => 1,
+                    _ => 2,
+                })
+                .unwrap_or(Zone::Outside);
+            out.push(Cluster {
+                points: std::mem::take(run),
+                nearest,
+                size,
+                zone,
+            });
+        }
+        run.clear();
+    };
+    for k in 1..=n {
+        match at(start + k) {
+            Some(p) => {
+                if let Some(last) = run.last() {
+                    if (p[0] - last[0]).hypot(p[1] - last[1]) > CLUSTER_GAP_M {
+                        close(&mut run, &mut out);
+                    }
+                }
+                run.push(p);
+            }
+            None => close(&mut run, &mut out),
+        }
+    }
+    close(&mut run, &mut out);
+    out
+}
+
+/// What the window draws: the fields, the last scan, what is really in the cell (it is a
+/// simulation), and what the guard made of it.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    pub fields: Fields,
+    pub cell: [f32; 4],
+    pub points: Vec<([f32; 2], Zone)>,
+    pub bodies: Vec<(Kind, Vec<[f32; 2]>)>,
+    pub verdict: Verdict,
+    pub traffic: bool,
+    pub fault: bool,
+    pub scans: u64,
+    /// The LiDAR is what holds the arm stopped (not a person's STOP).
+    pub holding: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fields() -> Fields {
+        Fields::around(0.46, Some([0.45, 0.45, 0.68]))
+    }
+
+    /// Scans of the world every tenth of a second for `seconds`, given to a guard: the verdict
+    /// after each.
+    fn watch(world: &mut World, guard: &mut Guard, fields: &Fields, t: &mut f64, seconds: f64) -> Vec<Verdict> {
+        let mut seen = Vec::new();
+        let end = *t + seconds;
+        while *t < end - 1e-9 {
+            for _ in 0..10 {
+                *t += 0.01;
+                world.step(0.01, fields);
+                guard.watch(*t);
+            }
+            if let Some(scan) = world.scan(*t) {
+                guard.take(&scan, fields);
+            }
+            guard.watch(*t);
+            seen.push(guard.verdict.clone());
+        }
+        seen
+    }
+
+    #[test]
+    fn the_fields_are_the_reach_and_what_a_person_walking_in_covers_before_the_arm_has_stopped() {
+        let f = fields();
+        // T: two scans (0.2 s), the loop (0.02 s), the arm coming to a stand (0.1 s).
+        assert!((f.response_s - 0.32).abs() < 1e-6);
+        // S = reach + K × T + the LiDAR's own error: 0.46 + 1.6 × 0.32 + 0.03.
+        assert!((f.protect - (0.46 + 0.512 + 0.03)).abs() < 1e-5, "{}", f.protect);
+        assert!((f.warn - f.protect - 0.3).abs() < 1e-6);
+        assert_eq!(f.zone([0.05, 0.0]), Zone::Own);
+        assert_eq!(f.zone([0.6, 0.0]), Zone::Booth);
+        assert_eq!(f.zone([-0.6, 0.0]), Zone::Protect);
+        assert_eq!(f.zone([0.0, 1.2]), Zone::Warn);
+        assert_eq!(f.zone([0.0, -1.5]), Zone::Outside);
+    }
+
+    #[test]
+    fn an_empty_cell_never_holds_the_arm_however_long_it_is_watched() {
+        // The walls, the booth, the noise, the gaps and the stray returns: ten minutes of
+        // scans of an empty cell, and the arm is never held nor warned for.
+        let f = fields();
+        let mut world = World::new(f.booth, 7);
+        let mut guard = Guard::new(0.0);
+        let mut t = 0.0;
+        let seen = watch(&mut world, &mut guard, &f, &mut t, 600.0);
+        assert!(seen.iter().all(|v| *v == Verdict::Clear), "{:?}", seen.iter().find(|v| **v != Verdict::Clear));
+    }
+
+    #[test]
+    fn a_person_walking_in_holds_the_arm_before_they_could_reach_anything_it_can() {
+        // Wherever they come in from and stand, at whatever walking pace: held by the time they
+        // are within the reach plus what they cover in the stopping time, and held for as long
+        // as they are inside; free a second after they have gone.
+        let f = fields();
+        for seed in 1..60u64 {
+            let mut world = World::new(f.booth, seed * 7919);
+            let mut guard = Guard::new(0.0);
+            let mut t = 0.0;
+            world.send_person(&f);
+            assert_eq!(world.bodies.len(), 1, "seed {seed}");
+            let mut was_held = false;
+            let mut gone_at = None;
+            while t < 30.0 {
+                for _ in 0..10 {
+                    t += 0.01;
+                    world.step(0.01, &f);
+                }
+                if let Some(scan) = world.scan(t) {
+                    guard.take(&scan, &f);
+                }
+                let Some(person) = world.bodies.first() else {
+                    gone_at.get_or_insert(t);
+                    continue;
+                };
+                // The nearest of the person's body to the arm.
+                let nearest = person
+                    .outline()
+                    .iter()
+                    .map(|p| p[0].hypot(p[1]))
+                    .fold(f32::INFINITY, f32::min);
+                // Inside the reach plus a stopping time's walk (less a scan's worth of walking
+                // and the noise): the arm must already be held.
+                if nearest < f.reach + APPROACH_M_S * ARM_STOP_S {
+                    assert!(guard.holds(), "seed {seed}: {nearest:.2} m from the arm and not held");
+                }
+                was_held |= guard.holds();
+            }
+            assert!(was_held, "seed {seed}");
+            let gone = gone_at.expect("they left");
+            assert!(!guard.holds(), "seed {seed}: still held at {t:.1}, gone at {gone:.1}");
+        }
+    }
+
+    #[test]
+    fn a_person_passing_outside_the_fields_holds_nothing_up() {
+        let f = fields();
+        for seed in 1..40u64 {
+            let mut world = World::new(f.booth, seed * 104_729);
+            let mut guard = Guard::new(0.0);
+            let mut t = 0.0;
+            world.pass_by(&f);
+            let seen = watch(&mut world, &mut guard, &f, &mut t, 6.0);
+            assert!(seen.iter().all(|v| !matches!(v, Verdict::Stopped(_))), "seed {seed}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn an_object_put_down_inside_holds_the_arm_until_it_is_taken_away_and_one_outside_does_not() {
+        let f = fields();
+        let (mut inside, mut outside) = (0, 0);
+        for seed in 1..80u64 {
+            let mut world = World::new(f.booth, seed * 15_485_863);
+            let mut guard = Guard::new(0.0);
+            let mut t = 0.0;
+            world.drop_object(&f);
+            let object = world.bodies[0].clone();
+            let nearest = object
+                .outline()
+                .iter()
+                .map(|p| p[0].hypot(p[1]))
+                .fold(f32::INFINITY, f32::min);
+            let seen = watch(&mut world, &mut guard, &f, &mut t, 1.0);
+            // (Seen from the arm, the side of a box towards it is nearer than its corners: what
+            // is well inside is held for, what is well outside is not.)
+            if nearest < f.protect - 0.05 {
+                inside += 1;
+                assert!(guard.holds(), "seed {seed}: {object:?}, {seen:?}");
+                world.clear();
+                let seen = watch(&mut world, &mut guard, &f, &mut t, 0.9);
+                assert!(guard.holds(), "held for a second after: {seen:?}");
+                watch(&mut world, &mut guard, &f, &mut t, 0.5);
+                assert!(!guard.holds());
+            } else if nearest > f.protect + 0.08 {
+                outside += 1;
+                assert!(seen.iter().all(|v| !matches!(v, Verdict::Stopped(_))), "seed {seed}: {seen:?}");
+            }
+        }
+        assert!(inside > 10 && outside > 10, "{inside} in, {outside} out");
+    }
+
+    #[test]
+    fn a_scanner_that_goes_quiet_holds_the_arm_and_lets_it_go_a_second_after_it_is_back() {
+        let f = fields();
+        let mut world = World::new(f.booth, 3);
+        let mut guard = Guard::new(0.0);
+        let mut t = 0.0;
+        watch(&mut world, &mut guard, &f, &mut t, 1.0);
+        assert_eq!(guard.verdict, Verdict::Clear);
+        world.fault = true;
+        let seen = watch(&mut world, &mut guard, &f, &mut t, 0.5);
+        assert_eq!(seen.last(), Some(&Verdict::Stopped(Why::Silent)));
+        // (Held within the silence allowed, three and a half scans.)
+        assert!(seen.iter().take(3).all(|v| *v == Verdict::Clear), "{seen:?}");
+        world.fault = false;
+        watch(&mut world, &mut guard, &f, &mut t, 0.8);
+        assert!(guard.holds());
+        watch(&mut world, &mut guard, &f, &mut t, 0.4);
+        assert_eq!(guard.verdict, Verdict::Clear);
+    }
+
+    #[test]
+    fn a_single_stray_return_inside_is_not_a_person() {
+        let f = fields();
+        let mut guard = Guard::new(0.0);
+        let mut ranges = vec![f32::NAN; BEAMS];
+        for _ in 0..5 {
+            ranges[200] = 0.5;
+            guard.take(&Scan { at: 0.1, ranges: ranges.clone() }, &f);
+        }
+        assert_eq!(guard.verdict, Verdict::Clear);
+        // Three beams next to each other, twice running: a thing.
+        for b in 199..=201 {
+            ranges[b] = 0.5;
+        }
+        guard.take(&Scan { at: 0.2, ranges: ranges.clone() }, &f);
+        assert_eq!(guard.verdict, Verdict::Clear);
+        guard.take(&Scan { at: 0.3, ranges: ranges.clone() }, &f);
+        assert!(guard.holds());
+    }
+
+    #[test]
+    fn people_coming_and_going_by_themselves_hold_the_arm_only_while_one_is_inside() {
+        let f = fields();
+        let mut world = World::new(f.booth, 99);
+        world.traffic = true;
+        let mut guard = Guard::new(0.0);
+        let mut t = 0.0;
+        let mut held_s = 0.0;
+        let mut wrongly = 0;
+        for _ in 0..3000 {
+            for _ in 0..10 {
+                t += 0.01;
+                world.step(0.01, &f);
+            }
+            if let Some(scan) = world.scan(t) {
+                guard.take(&scan, &f);
+            }
+            let someone_inside = world.bodies.iter().any(|b| {
+                b.outline().iter().any(|p| f.zone(*p) == Zone::Protect)
+            });
+            if guard.holds() {
+                held_s += 0.1;
+                // Held with no one inside: only in the second after someone has left.
+                if !someone_inside {
+                    wrongly += 1;
+                }
+            }
+        }
+        assert!(held_s > 10.0, "{held_s}");
+        // (Each visit leaves a second's hold behind it: never more than that.)
+        assert!((wrongly as f32) * 0.1 < held_s * 0.5, "{wrongly} scans held with no one inside, of {held_s} s");
+    }
+}
