@@ -1,0 +1,51 @@
+[package]
+name = "servoctl"
+version = "1.0.0-beta.64"
+edition = "2021"
+description = "Keyboard and leader/follower controller for Feetech STS servo arms (SO-101), with per-servo calibration."
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = "0.29"
+serialport = "4"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+log = "0.4"
+env_logger = "0.11"
+
+# Windows only: a second way to draw, Direct3D, for a computer whose graphics driver has no
+# OpenGL 2 (see `main`). Linux always has OpenGL (Mesa draws it in software where there is no
+# driver), so nothing is added there.
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.29", default-features = false, features = ["wgpu"] }
+wgpu = { version = "22.1", default-features = false, features = ["dx12"] }
+
+# x11rb with one change of servoctl's, so that it starts on a Linux whose libxcb is from before
+# 2016 (see vendor/README.md).
+[patch.crates-io]
+x11rb = { path = "vendor/x11rb" }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# The Direct3D library is only the second choice, for a computer without OpenGL 2: it is built
+# for size, not for speed, so that it adds as little as it can to the program.
+[profile.release.package.naga]
+opt-level = "s"
+[profile.release.package.wgpu-core]
+opt-level = "s"
+[profile.release.package.wgpu-hal]
+opt-level = "s"
+[profile.release.package.wgpu]
+opt-level = "s"
+[profile.release.package.egui-wgpu]
+opt-level = "s"
